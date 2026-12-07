@@ -1,0 +1,6 @@
+{
+  "name": "BM NEWS",
+  "description": "Global news intelligence, cross-source verification, bilingual English and Urdu AI editorial studio, reference-guided graphics composer, and official Meta Graph API publishing platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

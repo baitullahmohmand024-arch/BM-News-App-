@@ -1,0 +1,15 @@
+{
+  "appId": "com.bmnews.app",
+  "appName": "BM NEWS",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false,
+    "backgroundColor": "#0B1220"
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
