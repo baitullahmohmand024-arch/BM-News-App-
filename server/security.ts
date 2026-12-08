@@ -15,18 +15,59 @@ export function ensureDataDirs(): void {
 }
 
 // Derive a 32-byte key for AES-256-GCM token encryption at rest.
-// Falls back to an ephemeral in-memory key when TOKEN_ENCRYPTION_KEY is unset.
-const fallbackKey = crypto.randomBytes(32);
+// Uses TOKEN_ENCRYPTION_KEY when set; otherwise persists a CSPRNG key in
+// gitignored data/.token.key (mode 0600) so stored Meta tokens survive restarts.
+const KEY_FILE = path.resolve(DATA_DIR, '.token.key');
+let cachedFallbackKey: Buffer | null = null;
+
+function getOrCreatePersistedKey(): Buffer {
+  if (cachedFallbackKey) return cachedFallbackKey;
+  ensureDataDirs();
+  try {
+    if (fs.existsSync(KEY_FILE)) {
+      const hex = fs.readFileSync(KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+        cachedFallbackKey = Buffer.from(hex, 'hex');
+        return cachedFallbackKey;
+      }
+    }
+    const fresh = crypto.randomBytes(32);
+    fs.writeFileSync(KEY_FILE, fresh.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+    cachedFallbackKey = fresh;
+    return cachedFallbackKey;
+  } catch {
+    cachedFallbackKey = crypto.randomBytes(32);
+    return cachedFallbackKey;
+  }
+}
+
+function getLegacyFileKeyIfExists(): Buffer | null {
+  try {
+    if (fs.existsSync(KEY_FILE)) {
+      const hex = fs.readFileSync(KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 function getEncryptionKey(): Buffer {
   const configured = process.env.TOKEN_ENCRYPTION_KEY?.trim();
-  if (!configured) {
-    return fallbackKey;
+  if (configured) {
+    if (/^[0-9a-fA-F]{64}$/.test(configured)) {
+      return Buffer.from(configured, 'hex');
+    }
+    return crypto.createHash('sha256').update(configured).digest();
   }
-  if (/^[0-9a-fA-F]{64}$/.test(configured)) {
-    return Buffer.from(configured, 'hex');
+  const metaSecret = process.env.META_APP_SECRET?.trim();
+  if (metaSecret) {
+    return crypto.createHmac('sha256', metaSecret).update('bmnews-token-key-v1').digest();
   }
-  return crypto.createHash('sha256').update(configured).digest();
+  return getOrCreatePersistedKey();
 }
 
 export function encryptSecret(plaintext: string): string {
@@ -38,6 +79,16 @@ export function encryptSecret(plaintext: string): string {
   return `${iv.toString('base64')}.${tag.toString('base64')}.${encrypted.toString('base64')}`;
 }
 
+function tryDecryptWithKey(iv: Buffer, tag: Buffer, data: Buffer, key: Buffer): string | null {
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
 export function decryptSecret(payload: string): string | null {
   try {
     const parts = payload.split('.');
@@ -45,9 +96,15 @@ export function decryptSecret(payload: string): string | null {
     const iv = Buffer.from(parts[0], 'base64');
     const tag = Buffer.from(parts[1], 'base64');
     const data = Buffer.from(parts[2], 'base64');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    const primary = getEncryptionKey();
+    const out = tryDecryptWithKey(iv, tag, data, primary);
+    if (out !== null) return out;
+    // Backward compatibility for rows encrypted with data/.token.key before META_APP_SECRET key derivation
+    const legacy = getLegacyFileKeyIfExists();
+    if (legacy && !legacy.equals(primary)) {
+      return tryDecryptWithKey(iv, tag, data, legacy);
+    }
+    return null;
   } catch {
     return null;
   }

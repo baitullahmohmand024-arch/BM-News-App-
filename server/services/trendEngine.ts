@@ -8,13 +8,16 @@ const STOP_WORDS = new Set([
   'their', 'them', 'he', 'she', 'his', 'her', 'we', 'our', 'you', 'your', 'after',
   'before', 'over', 'under', 'into', 'out', 'about', 'up', 'down', 'new', 'says',
   'say', 'said', 'report', 'reports', 'amid', 'news', 'latest', 'live', 'update',
+  'اور', 'کا', 'کی', 'کے', 'کو', 'میں', 'سے', 'پر', 'نے', 'ہے', 'ہیں', 'تھا',
+  'تھی', 'تھے', 'ہو', 'کر', 'لئے', 'لیے', 'بھی', 'یہ', 'وہ', 'اس', 'ان', 'ایک',
+  'گیا', 'گئی', 'گئے', 'دیا', 'دی', 'نہیں', 'بعد', 'قبل', 'تک', 'کہ', 'جو',
 ]);
 
 export function normalizeTitle(title: string): string {
   return title
     .toLowerCase()
     .replace(/['’`]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^a-z0-9\u0600-\u06FF\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -23,7 +26,7 @@ export function extractSignificantTokens(title: string): Set<string> {
   const norm = normalizeTitle(title);
   const tokens = norm
     .split(' ')
-    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
   return new Set(tokens);
 }
 
@@ -47,62 +50,70 @@ export function classifyCategory(
 ): NewsCategory {
   const text = `${title} ${summary}`.toLowerCase();
 
-  if (/\b(breaking|urgent|just in|developing story|flash alert)\b/.test(text)) {
+  if (/\b(breaking|urgent|just in|developing story|flash alert)\b/.test(text) || /بریکنگ|اہم خبر|فوری/.test(text)) {
     return 'Breaking News';
   }
   if (
     /\b(war|airstrike|airstrikes|missile|ceasefire|troops|military|invasion|conflict|shelling|hostage|border clash|drone strike|artillery|nato|pentagon)\b/.test(
       text,
-    )
+    ) ||
+    /حملہ|حملے|فوج|جنگ|میزائل|دھماکہ|سرحد|اسرائیل|فلسطین|غزہ/.test(text)
   ) {
     return 'International Conflicts';
   }
   if (
     /\b(climate|emissions|carbon|wildfire|heatwave|flood|floods|earthquake|hurricane|cyclone|glacier|renewable|solar|drought|cop\d{2}|global warming)\b/.test(
       text,
-    )
+    ) ||
+    /زلزلہ|سیلاب|بارش|موسم|گرمی|سموگ|آلودگی/.test(text)
   ) {
     return 'Climate';
   }
   if (
     /\b(ai|artificial intelligence|cyber|software|semiconductor|chip|apple|google|microsoft|meta|openai|nvidia|smartphone|robot|robotics|tech|startup|algorithm|quantum)\b/.test(
       text,
-    )
+    ) ||
+    /ٹیکنالوجی|انٹرنیٹ|موبائل|سائبر|گوگل|مصنوعی ذہانت/.test(text)
   ) {
     return 'Technology';
   }
   if (
     /\b(economy|economic|inflation|gdp|imf|world bank|stock|stocks|market|trade|tariff|tariffs|oil price|central bank|fed|interest rate|billion|million|export|import|currency|rupee|dollar|bank|investment)\b/.test(
       text,
-    )
+    ) ||
+    /معیشت|ڈالر|روپیہ|پیٹرول|بجٹ|آئی ایم ایف|اسٹاک|سونا|مہنگائی|کاروبار|بینک|ٹیکس/.test(text)
   ) {
     return 'Business';
   }
   if (
     /\b(election|parliament|senate|congress|president|prime minister|minister|cabinet|diplomat|diplomacy|summit|sanctions|treaty|government|policy|supreme court|coalition|vote|ballot|pm |foreign office)\b/.test(
       text,
-    )
+    ) ||
+    /وزیراعظم|وزیر|پارلیمنٹ|قومی اسمبلی|سینیٹ|حکومت|الیکشن|عدالت|سپریم کورٹ|صدر|سیاست|کابینہ/.test(text)
   ) {
     return 'Politics';
   }
   if (
     /\b(nasa|space|mars|moon|asteroid|telescope|physics|researchers|scientists|study finds|discovery|biology|genetics|fossil|satellite|orbit|laboratory)\b/.test(
       text,
-    )
+    ) ||
+    /سائنس|خلا|تحقیق|سائنسدان/.test(text)
   ) {
     return 'Science';
   }
   if (
     /\b(health|hospital|vaccine|virus|disease|who |cancer|medical|doctor|patients|pandemic|outbreak|mental health|clinical trial|drug approval|polio)\b/.test(
       text,
-    )
+    ) ||
+    /صحت|ہسپتال|اسپتال|ڈاکٹر|ویکسین|پولیو|وائرس/.test(text)
   ) {
     return 'Health';
   }
   if (
     /\b(cricket|football|soccer|fifa|olympics|tennis|nba|nfl|match|tournament|championship|world cup|goal|wicket|test series|athlete|coach|league)\b/.test(
       text,
-    )
+    ) ||
+    /کرکٹ|میچ|پی ایس ایل|فٹبال|ہاکی|ورلڈ کپ|کپتان|کھلاڑی|وکٹ|بابر|شاہین/.test(text)
   ) {
     return 'Sports';
   }

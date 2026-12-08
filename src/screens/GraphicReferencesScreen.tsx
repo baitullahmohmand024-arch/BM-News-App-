@@ -8,10 +8,11 @@ import {
   Upload,
   Wand2,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, resolveApiUrl } from '../lib/api';
 import {
   composeNewsGraphic,
   DEFAULT_PRESETS,
+  OFFICIAL_REFERENCE_PREVIEW,
   SOCIAL_DIMENSIONS,
   type SocialDimension,
 } from '../lib/canvasComposer';
@@ -41,8 +42,20 @@ const BUILTIN_BACKDROPS = [
   },
 ];
 
+interface StudioGraphicText {
+  kicker: string;
+  exactTitle: string;
+  headlineEn: string;
+  captionEn: string;
+  headlineUr: string;
+  captionUr: string;
+  sourceName: string;
+  preferredLang: 'en' | 'ur';
+}
+
 interface GraphicReferencesScreenProps {
   selectedStory: NewsStory | null;
+  studioGraphicText?: StudioGraphicText | null;
   authState: AuthState;
   onRequireAuth: () => void;
   onAttachToPostStudio: (dataUrl: string) => void;
@@ -51,6 +64,7 @@ interface GraphicReferencesScreenProps {
 
 export function GraphicReferencesScreen({
   selectedStory,
+  studioGraphicText,
   authState,
   onRequireAuth,
   onAttachToPostStudio,
@@ -62,24 +76,23 @@ export function GraphicReferencesScreen({
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Composer state
-  const [mode, setMode] = useState<'reference' | 'scratch'>('scratch');
-  const [selectedRefId, setSelectedRefId] = useState<string | null>(null);
+  // Composer state (defaults to the user's official BM NEWS Broadcast reference style)
+  const [mode, setMode] = useState<'reference' | 'scratch'>('reference');
+  const [selectedRefId, setSelectedRefId] = useState<string | null>('official-bm-broadcast');
   const [selectedLogoUrl, setSelectedLogoUrl] = useState<string | null>(null);
   const [dimension, setDimension] = useState<SocialDimension>(SOCIAL_DIMENSIONS[0]);
   const [tokens, setTokens] = useState<GraphicLayoutTokens>(
-    DEFAULT_PRESETS['navy-gold-frame'].tokens,
+    DEFAULT_PRESETS['bm-broadcast'].tokens,
   );
-  const [lang, setLang] = useState<'en' | 'ur'>('en');
-  const [kicker, setKicker] = useState('PAKISTAN · GLOBAL BRIEFING');
-  const [headline, setHeadline] = useState(
-    'Global Diplomats Convene to Review Trade Corridors and Energy Stability',
-  );
-  const [deck, setDeck] = useState(
-    'Delegates across South Asia, Europe, and the Middle East outline phased regional infrastructure milestones.',
-  );
-  const [sourceLabel, setSourceLabel] = useState('BM NEWS Wire');
-  const [backdropSrc, setBackdropSrc] = useState<string | null>(BUILTIN_BACKDROPS[1].src);
+  const [lang, setLang] = useState<'en' | 'ur'>('ur');
+  const [kicker, setKicker] = useState('PAKISTAN · BREAKING NEWS');
+  const [badgeTop, setBadgeTop] = useState('BREAKING');
+  const [badgeBottom, setBadgeBottom] = useState('NEWS');
+  const [highlightText, setHighlightText] = useState('');
+  const [headline, setHeadline] = useState('وزیراعظم کا قوم کے لیے بڑا اعلان');
+  const [deck, setDeck] = useState('ملک ترقی کی نئی راہ پر گامزن');
+  const [sourceLabel, setSourceLabel] = useState('BM NEWS Desk');
+  const [backdropSrc, setBackdropSrc] = useState<string | null>(BUILTIN_BACKDROPS[2].src);
   const [backdropOpacity, setBackdropOpacity] = useState(0.35);
 
   useEffect(() => {
@@ -89,6 +102,21 @@ export function GraphicReferencesScreen({
     setDeck(selectedStory.summary.slice(0, 160));
     setSourceLabel(selectedStory.sourceName);
   }, [selectedStory]);
+
+  useEffect(() => {
+    if (!studioGraphicText) return;
+    setKicker(studioGraphicText.kicker || 'BM NEWS');
+    setSourceLabel(studioGraphicText.sourceName || '');
+    if (studioGraphicText.preferredLang === 'ur' && studioGraphicText.headlineUr) {
+      setLang('ur');
+      setHeadline(studioGraphicText.headlineUr);
+      setDeck(studioGraphicText.captionUr || '');
+    } else {
+      setLang('en');
+      setHeadline(studioGraphicText.headlineEn || studioGraphicText.exactTitle);
+      setDeck(studioGraphicText.captionEn || '');
+    }
+  }, [studioGraphicText]);
 
   const loadLibrary = async () => {
     if (!authState.authenticated) {
@@ -100,7 +128,7 @@ export function GraphicReferencesScreen({
       setLibrary(res.graphics);
       const firstLogo = res.graphics.find((g) => g.kind === 'logo');
       if (firstLogo && !selectedLogoUrl) {
-        setSelectedLogoUrl(firstLogo.fileUrl);
+        setSelectedLogoUrl(resolveApiUrl(firstLogo.fileUrl));
       }
     } catch {
       // ignore
@@ -132,8 +160,39 @@ export function GraphicReferencesScreen({
       backdropSrc,
       logoSrc: selectedLogoUrl,
       backdropOpacity,
+      badgeTop,
+      badgeBottom,
+      highlightText,
+      activeCategory: selectedStory?.category || kicker,
     });
-  }, [dimension, tokens, lang, kicker, headline, deck, sourceLabel, backdropSrc, selectedLogoUrl, backdropOpacity]);
+  }, [
+    dimension,
+    tokens,
+    lang,
+    kicker,
+    headline,
+    deck,
+    sourceLabel,
+    backdropSrc,
+    selectedLogoUrl,
+    backdropOpacity,
+    badgeTop,
+    badgeBottom,
+    highlightText,
+    selectedStory?.category,
+  ]);
+
+  const handleUploadNewsPhoto = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setNotice({ type: 'err', text: 'Only PNG, JPEG, or WebP photos are supported.' });
+      return;
+    }
+    const { dataUrl } = await readFileAsDataUrl(file);
+    setBackdropSrc(dataUrl);
+    setNotice({ type: 'ok', text: `Applied "${file.name}" to the news photo area.` });
+  };
 
   const handleUploadFiles = async (
     files: FileList | null,
@@ -172,7 +231,7 @@ export function GraphicReferencesScreen({
           setMode('reference');
         }
         if (kind === 'logo') {
-          setSelectedLogoUrl(res.graphic.fileUrl);
+          setSelectedLogoUrl(resolveApiUrl(res.graphic.fileUrl));
         }
       }
       await loadLibrary();
@@ -286,8 +345,125 @@ export function GraphicReferencesScreen({
             </label>
           </div>
 
-          {!authState.authenticated ? (
-            <p className="py-4 text-xs text-slate-500 dark:text-slate-400">
+          <div className="grid gap-4 sm:grid-cols-3">
+            {/* Built-in Official BM NEWS Broadcast Reference uploaded by user */}
+            <div
+              className={`border p-2.5 text-xs ${
+                selectedRefId === 'official-bm-broadcast'
+                  ? 'border-[#9A7424] dark:border-[#C9A24D]'
+                  : 'border-[#E2DFD7] dark:border-white/10'
+              }`}
+            >
+              <img
+                src={OFFICIAL_REFERENCE_PREVIEW}
+                alt="BM NEWS Official Broadcast Reference"
+                className="h-28 w-full bg-[#02153E] object-cover"
+              />
+              <p className="mt-2 truncate font-semibold">BM Broadcast (Official)</p>
+              <div className="mt-1.5 flex items-center gap-1">
+                {['#02153E', '#D90416', '#F5C13A'].map((hex, i) => (
+                  <span
+                    key={i}
+                    className="h-3 w-3 border border-white/20"
+                    style={{ backgroundColor: hex }}
+                    title={hex}
+                  />
+                ))}
+                <span className="ml-1 truncate text-[10px] text-slate-500 dark:text-slate-400">
+                  built-in ref
+                </span>
+              </div>
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[#E2DFD7] pt-2 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedRefId('official-bm-broadcast');
+                    setTokens(DEFAULT_PRESETS['bm-broadcast'].tokens);
+                    setMode('reference');
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-[#9A7424] hover:underline dark:text-[#C9A24D]"
+                >
+                  <Check className="h-3 w-3" />
+                  {selectedRefId === 'official-bm-broadcast' ? 'Active Style' : 'Apply Style'}
+                </button>
+              </div>
+            </div>
+
+            {references.map((ref) => {
+              const active = selectedRefId === ref.id;
+              return (
+                <div
+                  key={ref.id}
+                  className={`border p-2.5 text-xs ${
+                    active
+                      ? 'border-[#9A7424] dark:border-[#C9A24D]'
+                      : 'border-[#E2DFD7] dark:border-white/10'
+                  }`}
+                >
+                  <img
+                    src={resolveApiUrl(ref.fileUrl)}
+                    alt={ref.name}
+                    className="h-28 w-full bg-[#0D1628] object-cover"
+                  />
+                  <p className="mt-2 truncate font-medium">{ref.name}</p>
+                  {ref.layoutTokens && (
+                    <div className="mt-1.5 flex items-center gap-1">
+                      {[
+                        ref.layoutTokens.backgroundColor,
+                        ref.layoutTokens.accentColor,
+                        ref.layoutTokens.textColor,
+                      ].map((hex, i) => (
+                        <span
+                          key={i}
+                          className="h-3 w-3 border border-white/20"
+                          style={{ backgroundColor: hex }}
+                          title={hex}
+                        />
+                      ))}
+                      <span className="ml-1 truncate text-[10px] text-slate-500 dark:text-slate-400">
+                        {ref.layoutTokens.layoutStyle}
+                      </span>
+                    </div>
+                  )}
+                  <div className="mt-2.5 flex items-center justify-between gap-2 pt-2 border-t border-[#E2DFD7] dark:border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (ref.layoutTokens) {
+                          setSelectedRefId(ref.id);
+                          setTokens(ref.layoutTokens);
+                          setMode('reference');
+                        } else {
+                          void handleAnalyzeReference(ref);
+                        }
+                      }}
+                      disabled={analyzingId === ref.id}
+                      className="inline-flex items-center gap-1 font-semibold text-[#9A7424] hover:underline dark:text-[#C9A24D]"
+                    >
+                      {analyzingId === ref.id ? (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      ) : ref.layoutTokens ? (
+                        <Check className="h-3 w-3" />
+                      ) : (
+                        <Wand2 className="h-3 w-3" />
+                      )}
+                      {ref.layoutTokens ? 'Apply Style' : 'Analyze'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(ref.id)}
+                      className="text-slate-400 hover:text-rose-500"
+                      aria-label={`Delete ${ref.name}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {!authState.authenticated && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
               <button
                 type="button"
                 onClick={onRequireAuth}
@@ -295,87 +471,8 @@ export function GraphicReferencesScreen({
               >
                 Sign in as an editor
               </button>{' '}
-              to save uploaded reference graphics permanently to your server library. You can still compose and export PNG graphics from scratch below.
+              to save additional custom reference designs permanently.
             </p>
-          ) : references.length === 0 ? (
-            <p className="border border-dashed border-[#E2DFD7] py-6 text-center text-xs text-slate-500 dark:border-white/15 dark:text-slate-400">
-              No reference graphics uploaded yet. Upload a PNG, JPEG, or WebP layout to reuse its visual style.
-            </p>
-          ) : (
-            <div className="grid gap-4 sm:grid-cols-3">
-              {references.map((ref) => {
-                const active = selectedRefId === ref.id;
-                return (
-                  <div
-                    key={ref.id}
-                    className={`border p-2.5 text-xs ${
-                      active
-                        ? 'border-[#9A7424] dark:border-[#C9A24D]'
-                        : 'border-[#E2DFD7] dark:border-white/10'
-                    }`}
-                  >
-                    <img
-                      src={ref.fileUrl}
-                      alt={ref.name}
-                      className="h-28 w-full bg-[#0D1628] object-cover"
-                    />
-                    <p className="mt-2 truncate font-medium">{ref.name}</p>
-                    {ref.layoutTokens && (
-                      <div className="mt-1.5 flex items-center gap-1">
-                        {[
-                          ref.layoutTokens.backgroundColor,
-                          ref.layoutTokens.accentColor,
-                          ref.layoutTokens.textColor,
-                        ].map((hex, i) => (
-                          <span
-                            key={i}
-                            className="h-3 w-3 border border-white/20"
-                            style={{ backgroundColor: hex }}
-                            title={hex}
-                          />
-                        ))}
-                        <span className="ml-1 truncate text-[10px] text-slate-500 dark:text-slate-400">
-                          {ref.layoutTokens.layoutStyle}
-                        </span>
-                      </div>
-                    )}
-                    <div className="mt-2.5 flex items-center justify-between gap-2 pt-2 border-t border-[#E2DFD7] dark:border-white/10">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (ref.layoutTokens) {
-                            setSelectedRefId(ref.id);
-                            setTokens(ref.layoutTokens);
-                            setMode('reference');
-                          } else {
-                            void handleAnalyzeReference(ref);
-                          }
-                        }}
-                        disabled={analyzingId === ref.id}
-                        className="inline-flex items-center gap-1 font-semibold text-[#9A7424] hover:underline dark:text-[#C9A24D]"
-                      >
-                        {analyzingId === ref.id ? (
-                          <RefreshCw className="h-3 w-3 animate-spin" />
-                        ) : ref.layoutTokens ? (
-                          <Check className="h-3 w-3" />
-                        ) : (
-                          <Wand2 className="h-3 w-3" />
-                        )}
-                        {ref.layoutTokens ? 'Apply Style' : 'Analyze'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(ref.id)}
-                        className="text-slate-400 hover:text-rose-500"
-                        aria-label={`Delete ${ref.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
           )}
         </section>
 
@@ -413,27 +510,29 @@ export function GraphicReferencesScreen({
               {selectedLogoUrl === null && <Check className="h-3.5 w-3.5 text-[#C9A24D]" />}
             </button>
 
-            {logos.map((logo) => (
+            {logos.map((logo) => {
+              const logoUrl = resolveApiUrl(logo.fileUrl);
+              return (
               <div
                 key={logo.id}
                 className={`flex items-center justify-between gap-2 border px-3 py-2 text-xs ${
-                  selectedLogoUrl === logo.fileUrl
+                  selectedLogoUrl === logoUrl
                     ? 'border-[#9A7424] bg-[#F8F7F4] dark:border-[#C9A24D] dark:bg-[#0B1220]'
                     : 'border-[#E2DFD7] dark:border-white/10'
                 }`}
               >
                 <button
                   type="button"
-                  onClick={() => setSelectedLogoUrl(logo.fileUrl)}
+                  onClick={() => setSelectedLogoUrl(logoUrl)}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 >
-                  <img src={logo.fileUrl} alt={logo.name} className="h-6 w-10 object-contain" />
+                  <img src={logoUrl} alt={logo.name} className="h-6 w-10 object-contain" />
                   <span className="truncate">{logo.name}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    if (selectedLogoUrl === logo.fileUrl) setSelectedLogoUrl(null);
+                    if (selectedLogoUrl === logoUrl) setSelectedLogoUrl(null);
                     void handleDelete(logo.id);
                   }}
                   className="text-slate-400 hover:text-rose-500"
@@ -442,7 +541,8 @@ export function GraphicReferencesScreen({
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       </div>
@@ -523,6 +623,49 @@ export function GraphicReferencesScreen({
 
           {/* Text Inputs */}
           <div className="space-y-3">
+            {(studioGraphicText || selectedStory) && (
+              <div className="flex flex-wrap gap-1.5">
+                {(studioGraphicText?.exactTitle || selectedStory?.title) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLang('en');
+                      setHeadline(studioGraphicText?.exactTitle || selectedStory?.title || '');
+                      setDeck(selectedStory?.summary.slice(0, 150) || '');
+                    }}
+                    className="border border-[#E2DFD7] px-2.5 py-1 text-[11px] font-medium hover:border-[#9A7424] dark:border-white/15 dark:hover:border-[#C9A24D]"
+                  >
+                    Use Exact News Title
+                  </button>
+                )}
+                {studioGraphicText?.headlineEn && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLang('en');
+                      setHeadline(studioGraphicText.headlineEn);
+                      setDeck(studioGraphicText.captionEn || '');
+                    }}
+                    className="border border-[#E2DFD7] px-2.5 py-1 text-[11px] font-medium hover:border-[#9A7424] dark:border-white/15 dark:hover:border-[#C9A24D]"
+                  >
+                    Use AI Hook (EN)
+                  </button>
+                )}
+                {studioGraphicText?.headlineUr && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLang('ur');
+                      setHeadline(studioGraphicText.headlineUr);
+                      setDeck(studioGraphicText.captionUr || '');
+                    }}
+                    className="border border-[#E2DFD7] px-2.5 py-1 text-[11px] font-medium hover:border-[#9A7424] dark:border-white/15 dark:hover:border-[#C9A24D]"
+                  >
+                    Use AI Hook (اردو)
+                  </button>
+                )}
+              </div>
+            )}
             <div>
               <label className="block text-xs text-slate-500 dark:text-slate-400">Kicker</label>
               <input
@@ -534,7 +677,9 @@ export function GraphicReferencesScreen({
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400">Headline</label>
+              <label className="block text-xs text-slate-500 dark:text-slate-400">
+                Headline / Hook on Graphic
+              </label>
               <textarea
                 rows={2}
                 dir={lang === 'ur' ? 'rtl' : 'ltr'}
@@ -546,7 +691,9 @@ export function GraphicReferencesScreen({
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400">Subheadline / Deck</label>
+              <label className="block text-xs text-slate-500 dark:text-slate-400">
+                Subheadline / Short Hook (optional — leave blank for bold title only)
+              </label>
               <textarea
                 rows={2}
                 dir={lang === 'ur' ? 'rtl' : 'ltr'}
@@ -557,18 +704,71 @@ export function GraphicReferencesScreen({
                 }`}
               />
             </div>
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400">Source attribution</label>
-              <input
-                type="text"
-                value={sourceLabel}
-                onChange={(e) => setSourceLabel(e.target.value)}
-                className="mt-1 w-full border border-[#E2DFD7] bg-[#F8F7F4] px-3 py-2 text-xs dark:border-white/15 dark:bg-[#0B1220] dark:text-white"
-              />
+            <div className="space-y-1.5">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={tokens.showSourceFooter}
+                  onChange={(e) => setTokens({ ...tokens, showSourceFooter: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[#C9A24D]"
+                />
+                <span>Show footer credit on graphic</span>
+              </label>
+              {tokens.showSourceFooter && (
+                <input
+                  type="text"
+                  value={sourceLabel}
+                  onChange={(e) => setSourceLabel(e.target.value)}
+                  placeholder="e.g. BM NEWS Desk"
+                  className="w-full border border-[#E2DFD7] bg-[#F8F7F4] px-3 py-2 text-xs dark:border-white/15 dark:bg-[#0B1220] dark:text-white"
+                />
+              )}
             </div>
           </div>
 
-          {/* Colors & Backdrop */}
+          {tokens.layoutStyle === 'bm-broadcast' && (
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  Red Badge
+                </label>
+                <input
+                  type="text"
+                  value={badgeTop}
+                  onChange={(e) => setBadgeTop(e.target.value)}
+                  placeholder="BREAKING"
+                  className="mt-1 w-full border border-[#E2DFD7] bg-[#F8F7F4] px-2.5 py-1.5 text-xs font-semibold uppercase dark:border-white/15 dark:bg-[#0B1220] dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  Blue Badge
+                </label>
+                <input
+                  type="text"
+                  value={badgeBottom}
+                  onChange={(e) => setBadgeBottom(e.target.value)}
+                  placeholder="NEWS"
+                  className="mt-1 w-full border border-[#E2DFD7] bg-[#F8F7F4] px-2.5 py-1.5 text-xs font-semibold uppercase dark:border-white/15 dark:bg-[#0B1220] dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  Gold Words
+                </label>
+                <input
+                  type="text"
+                  dir={lang === 'ur' ? 'rtl' : 'ltr'}
+                  value={highlightText}
+                  onChange={(e) => setHighlightText(e.target.value)}
+                  placeholder="Auto (last 2)"
+                  className="mt-1 w-full border border-[#E2DFD7] bg-[#F8F7F4] px-2.5 py-1.5 text-xs dark:border-white/15 dark:bg-[#0B1220] dark:text-white"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Colors & News Photo */}
           <div className="grid grid-cols-3 gap-3">
             {[
               { label: 'Canvas', key: 'backgroundColor' as const },
@@ -588,9 +788,21 @@ export function GraphicReferencesScreen({
           </div>
 
           <div className="space-y-2">
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-              Editorial Backdrop
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                News Photo / Backdrop
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-[#9A7424] hover:underline dark:text-[#C9A24D]">
+                <Upload className="h-3 w-3" />
+                Upload Photo
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={(e) => void handleUploadNewsPhoto(e.target.files)}
+                  className="sr-only"
+                />
+              </label>
+            </div>
             <div className="grid grid-cols-3 gap-1.5">
               {BUILTIN_BACKDROPS.map((b) => (
                 <button
@@ -607,7 +819,7 @@ export function GraphicReferencesScreen({
                 </button>
               ))}
             </div>
-            {backdropSrc && (
+            {backdropSrc && tokens.layoutStyle !== 'bm-broadcast' && (
               <label className="block text-[11px] text-slate-500 dark:text-slate-400">
                 Backdrop visibility ({Math.round(backdropOpacity * 100)}%)
                 <input

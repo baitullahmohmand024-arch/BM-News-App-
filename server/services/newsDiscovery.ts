@@ -10,6 +10,7 @@ import {
   jaccardSimilarity,
   normalizeTitle,
 } from './trendEngine.ts';
+import { runAutoPublishCycle } from './autoPublisher.ts';
 import type { DiscoveryRun, NewsProviderRecord } from '../../src/shared/types.ts';
 
 interface RawFeedItem {
@@ -85,12 +86,14 @@ async function fetchRssProvider(providerUrl: string): Promise<RawFeedItem[]> {
     const link = typeof raw.link === 'string' ? raw.link.trim() : '';
     if (!title || !isSafePublicUrl(link)) continue;
 
-    const summaryRaw =
-      (raw.contentSnippet as string) ||
-      (raw.summary as string) ||
-      (raw.content as string) ||
-      '';
-    const summary = sanitizePlainText(summaryRaw, 420);
+    const candidates = [
+      raw.contentSnippet as string | undefined,
+      raw.summary as string | undefined,
+      raw.content as string | undefined,
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => sanitizePlainText(v, 900));
+    const summary = candidates.sort((a, b) => b.length - a.length)[0] || '';
 
     const dateCandidate = (raw.isoDate as string) || (raw.pubDate as string) || '';
     const parsedDate = Date.parse(dateCandidate);
@@ -496,6 +499,16 @@ export async function runNewsDiscovery(
       string,
       unknown
     >;
+
+    if (trigger === 'scheduled') {
+      const latestSettings = getPlatformSettings();
+      if (latestSettings.autoPublishEnabled && !latestSettings.globalPaused) {
+        void runAutoPublishCycle('scheduled').catch((err) => {
+          console.error('[BM NEWS] Scheduled auto-publish error:', err);
+        });
+      }
+    }
+
     return mapDiscoveryRun(row);
   } catch (err) {
     const finishedAt = new Date().toISOString();

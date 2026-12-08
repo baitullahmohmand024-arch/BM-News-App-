@@ -21,21 +21,80 @@ export function getMetaRedirectUri(): string {
   return `${base}/api/meta/callback`;
 }
 
+function getEnvPermanentPage(): {
+  pageId: string;
+  pageToken: string;
+  pageName: string;
+} | null {
+  const pageId = process.env.META_PAGE_ID?.trim();
+  const pageToken = process.env.META_PAGE_ACCESS_TOKEN?.trim();
+  if (!pageId || !pageToken) return null;
+  const pageName = process.env.META_PAGE_NAME?.trim() || 'BM News';
+  return { pageId, pageToken, pageName };
+}
+
+function getLatestMetaRow(userId: string | null): Record<string, unknown> | undefined {
+  if (userId) {
+    const own = db
+      .prepare('SELECT * FROM meta_connection WHERE user_id = ? LIMIT 1')
+      .get(userId) as Record<string, unknown> | undefined;
+    if (own?.user_access_token_enc || own?.selected_page_token_enc) {
+      return own;
+    }
+  }
+  // Shared single-newsroom fallback: reuse the latest connected Facebook Page so editors never reconnect repeatedly
+  return db
+    .prepare(
+      `SELECT * FROM meta_connection
+       WHERE selected_page_token_enc IS NOT NULL OR user_access_token_enc IS NOT NULL
+       ORDER BY updated_at DESC LIMIT 1`,
+    )
+    .get() as Record<string, unknown> | undefined;
+}
+
 export function getMetaConnectionStatus(userId: string | null): MetaConnectionStatus {
   const appIdPresent = Boolean(process.env.META_APP_ID?.trim());
   const appSecretPresent = Boolean(process.env.META_APP_SECRET?.trim());
-  const configured = appIdPresent && appSecretPresent;
+  const envPage = getEnvPermanentPage();
+  const configured = (appIdPresent && appSecretPresent) || Boolean(envPage);
   const redirectUri = getMetaRedirectUri();
 
-  const row = userId
-    ? (db.prepare('SELECT * FROM meta_connection WHERE user_id = ? LIMIT 1').get(userId) as
-        | Record<string, unknown>
-        | undefined)
-    : (db.prepare('SELECT * FROM meta_connection ORDER BY updated_at DESC LIMIT 1').get() as
-        | Record<string, unknown>
-        | undefined);
+  const row = getLatestMetaRow(userId);
 
-  if (!row || !row.user_access_token_enc) {
+  if (!row || (!row.user_access_token_enc && !row.selected_page_token_enc)) {
+    if (envPage) {
+      return {
+        configured: true,
+        connected: true,
+        appIdPresent,
+        appSecretPresent,
+        redirectUriDev: redirectUri,
+        redirectUriHint: '/api/meta/callback',
+        userName: 'Permanent Page Token',
+        tokenExpiresAt: null,
+        tokenExpired: false,
+        permissions: [
+          { permission: 'pages_show_list', status: 'granted' },
+          { permission: 'pages_read_engagement', status: 'granted' },
+          { permission: 'pages_manage_posts', status: 'granted' },
+        ],
+        pages: [
+          {
+            id: envPage.pageId,
+            name: envPage.pageName,
+            category: 'News Page',
+            tasks: ['CREATE_CONTENT', 'MANAGE'],
+            hasInstagramLink: false,
+          },
+        ],
+        selectedPageId: envPage.pageId,
+        selectedPageName: envPage.pageName,
+        lastCheckedAt: new Date().toISOString(),
+        lastError: null,
+        instagramStatus: 'not_connected_planned',
+      };
+    }
+
     return {
       configured,
       connected: false,
@@ -57,7 +116,20 @@ export function getMetaConnectionStatus(userId: string | null): MetaConnectionSt
   }
 
   const expiresAt = row.token_expires_at ? String(row.token_expires_at) : null;
-  const tokenExpired = expiresAt ? Date.parse(expiresAt) <= Date.now() : false;
+  const timeExpired = expiresAt ? Date.parse(expiresAt) <= Date.now() : false;
+  const userTokenReadable = row.user_access_token_enc
+    ? Boolean(decryptSecret(String(row.user_access_token_enc)))
+    : false;
+  const hasSelectedPage = Boolean(row.selected_page_id && row.selected_page_token_enc);
+  const pageTokenReadable = hasSelectedPage
+    ? Boolean(decryptSecret(String(row.selected_page_token_enc)))
+    : false;
+
+  // Meta Page Access Tokens issued from long-lived user tokens never expire.
+  // Keep BM News connected as long as the Page token is readable!
+  const permanentPageReady = hasSelectedPage && pageTokenReadable;
+  const keyMismatch = !permanentPageReady && (!userTokenReadable || (hasSelectedPage && !pageTokenReadable));
+  const tokenExpired = permanentPageReady ? false : timeExpired || keyMismatch;
 
   let permissions: { permission: string; status: string }[] = [];
   let pages: FacebookPageSummary[] = [];
@@ -72,6 +144,35 @@ export function getMetaConnectionStatus(userId: string | null): MetaConnectionSt
     pages = [];
   }
 
+  if (!permanentPageReady && tokenExpired && envPage) {
+    return {
+      configured: true,
+      connected: true,
+      appIdPresent,
+      appSecretPresent,
+      redirectUriDev: redirectUri,
+      redirectUriHint: '/api/meta/callback',
+      userName: 'Permanent Page Token',
+      tokenExpiresAt: null,
+      tokenExpired: false,
+      permissions,
+      pages: [
+        {
+          id: envPage.pageId,
+          name: envPage.pageName,
+          category: 'News Page',
+          tasks: ['CREATE_CONTENT', 'MANAGE'],
+          hasInstagramLink: false,
+        },
+      ],
+      selectedPageId: envPage.pageId,
+      selectedPageName: envPage.pageName,
+      lastCheckedAt: new Date().toISOString(),
+      lastError: null,
+      instagramStatus: 'not_connected_planned',
+    };
+  }
+
   return {
     configured,
     connected: !tokenExpired,
@@ -80,14 +181,18 @@ export function getMetaConnectionStatus(userId: string | null): MetaConnectionSt
     redirectUriDev: redirectUri,
     redirectUriHint: '/api/meta/callback',
     userName: row.meta_user_name ? String(row.meta_user_name) : null,
-    tokenExpiresAt: expiresAt,
+    tokenExpiresAt: permanentPageReady ? null : expiresAt,
     tokenExpired,
     permissions,
     pages,
     selectedPageId: row.selected_page_id ? String(row.selected_page_id) : null,
     selectedPageName: row.selected_page_name ? String(row.selected_page_name) : null,
     lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : null,
-    lastError: row.last_error ? String(row.last_error) : null,
+    lastError: keyMismatch
+      ? 'Stored Facebook session needs a one-time reconnect after a server reset. Click "Connect Facebook Page" once to save it.'
+      : row.last_error
+        ? String(row.last_error)
+        : null,
     instagramStatus: 'not_connected_planned',
   };
 }
@@ -238,8 +343,9 @@ export async function syncMetaAccountDetails(
     }));
 
     const prevPageId = existing?.selected_page_id ? String(existing.selected_page_id) : null;
+    const bmNewsMatch = rawPages.find((p) => p.name.trim().toLowerCase() === 'bm news');
     const chosenRaw =
-      rawPages.find((p) => p.id === prevPageId) || rawPages[0] || null;
+      rawPages.find((p) => p.id === prevPageId) || bmNewsMatch || rawPages[0] || null;
 
     const id = existing?.id ? String(existing.id) : crypto.randomUUID();
     const tokenExpiresAt =
@@ -324,7 +430,163 @@ export async function selectFacebookPage(userId: string, pageId: string): Promis
 }
 
 export function disconnectMeta(userId: string): void {
-  db.prepare('DELETE FROM meta_connection WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM meta_connection WHERE user_id = ? OR user_id = ?').run(
+    userId,
+    'vault-restored',
+  );
+}
+
+interface SealedMetaSnapshot {
+  v: 1;
+  metaUserName: string | null;
+  userAccessToken: string | null;
+  tokenExpiresAt: string | null;
+  permissionsJson: string;
+  pagesJson: string;
+  selectedPageId: string;
+  selectedPageName: string;
+  selectedPageToken: string;
+}
+
+/**
+ * Exports an opaque AES-256-GCM server-sealed blob of the active Facebook Page connection.
+ * Only this server (holding TOKEN_ENCRYPTION_KEY / META_APP_SECRET) can decrypt or verify it.
+ */
+export function exportSealedMetaVault(userId: string | null): string | null {
+  const row = (
+    userId
+      ? db
+          .prepare('SELECT * FROM meta_connection WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1')
+          .get(userId)
+      : undefined
+  ) as Record<string, unknown> | undefined;
+
+  const active =
+    row ||
+    (db
+      .prepare(
+        `SELECT * FROM meta_connection
+         WHERE selected_page_id IS NOT NULL AND selected_page_token_enc IS NOT NULL
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .get() as Record<string, unknown> | undefined);
+
+  if (!active || !active.selected_page_id || !active.selected_page_token_enc) return null;
+  const pageToken = decryptSecret(String(active.selected_page_token_enc));
+  if (!pageToken) return null;
+
+  const userToken = active.user_access_token_enc
+    ? decryptSecret(String(active.user_access_token_enc))
+    : null;
+
+  const snapshot: SealedMetaSnapshot = {
+    v: 1,
+    metaUserName: active.meta_user_name ? String(active.meta_user_name) : null,
+    userAccessToken: userToken,
+    tokenExpiresAt: active.token_expires_at ? String(active.token_expires_at) : null,
+    permissionsJson: String(active.permissions_json || '[]'),
+    pagesJson: String(active.pages_json || '[]'),
+    selectedPageId: String(active.selected_page_id),
+    selectedPageName: String(active.selected_page_name || 'BM News'),
+    selectedPageToken: pageToken,
+  };
+
+  return encryptSecret(JSON.stringify(snapshot));
+}
+
+/**
+ * Verifies the AES-256-GCM auth tag of a server-sealed vault blob and restores the
+ * Facebook Page connection into SQLite if the container disk was reset.
+ */
+export function restoreSealedMetaVault(
+  vault: string,
+  userId: string | null,
+): MetaConnectionStatus | null {
+  if (!vault || vault.length > 24_000) return null;
+  const plain = decryptSecret(vault.trim());
+  if (!plain) return null;
+
+  let snap: Partial<SealedMetaSnapshot>;
+  try {
+    snap = JSON.parse(plain) as Partial<SealedMetaSnapshot>;
+  } catch {
+    return null;
+  }
+
+  if (
+    snap.v !== 1 ||
+    typeof snap.selectedPageId !== 'string' ||
+    !snap.selectedPageId.trim() ||
+    typeof snap.selectedPageToken !== 'string' ||
+    !snap.selectedPageToken.trim()
+  ) {
+    return null;
+  }
+
+  const targetUserId = userId || 'vault-restored';
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare('SELECT id FROM meta_connection WHERE user_id = ? LIMIT 1')
+    .get(targetUserId) as { id: string } | undefined;
+
+  const pageTokenEnc = encryptSecret(snap.selectedPageToken);
+  const userTokenEnc =
+    typeof snap.userAccessToken === 'string' && snap.userAccessToken.trim()
+      ? encryptSecret(snap.userAccessToken)
+      : null;
+
+  if (existing) {
+    db.prepare(
+      `UPDATE meta_connection
+       SET meta_user_name = ?,
+           user_access_token_enc = COALESCE(?, user_access_token_enc),
+           token_expires_at = ?,
+           permissions_json = ?,
+           pages_json = ?,
+           selected_page_id = ?,
+           selected_page_name = ?,
+           selected_page_token_enc = ?,
+           last_checked_at = ?,
+           last_error = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      snap.metaUserName ?? null,
+      userTokenEnc,
+      snap.tokenExpiresAt ?? null,
+      typeof snap.permissionsJson === 'string' ? snap.permissionsJson : '[]',
+      typeof snap.pagesJson === 'string' ? snap.pagesJson : '[]',
+      snap.selectedPageId.trim(),
+      (snap.selectedPageName || 'BM News').trim(),
+      pageTokenEnc,
+      now,
+      now,
+      existing.id,
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO meta_connection (
+        id, user_id, meta_user_name, user_access_token_enc, token_expires_at,
+        permissions_json, pages_json, selected_page_id, selected_page_name,
+        selected_page_token_enc, last_checked_at, last_error, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+    ).run(
+      crypto.randomUUID(),
+      targetUserId,
+      snap.metaUserName ?? null,
+      userTokenEnc,
+      snap.tokenExpiresAt ?? null,
+      typeof snap.permissionsJson === 'string' ? snap.permissionsJson : '[]',
+      typeof snap.pagesJson === 'string' ? snap.pagesJson : '[]',
+      snap.selectedPageId.trim(),
+      (snap.selectedPageName || 'BM News').trim(),
+      pageTokenEnc,
+      now,
+      now,
+    );
+  }
+
+  return getMetaConnectionStatus(targetUserId);
 }
 
 export interface PublishRequest {
@@ -339,6 +601,7 @@ export interface PublishRequest {
   trendScore?: number;
   sourceCount?: number;
   graphicDataUrl?: string | null;
+  includeSourceLink?: boolean;
   mode: 'manual' | 'automated';
 }
 
@@ -444,15 +707,14 @@ export async function publishToFacebookPage(req: PublishRequest): Promise<Publis
     });
   }
 
-  // 6. Meta connection & selected Page check
-  const conn = db
-    .prepare('SELECT * FROM meta_connection WHERE user_id = ? LIMIT 1')
-    .get(req.userId) as Record<string, unknown> | undefined;
-
+  // 6. Meta connection & selected Page check (supports shared newsroom connection & permanent env Page token)
+  const conn = getLatestMetaRow(req.userId);
+  const envPage = getEnvPermanentPage();
   const metaStatus = getMetaConnectionStatus(req.userId);
-  const pageToken = conn?.selected_page_token_enc
+  const dbPageToken = conn?.selected_page_token_enc
     ? decryptSecret(String(conn.selected_page_token_enc))
     : null;
+  const pageToken = dbPageToken || envPage?.pageToken || null;
 
   const metaReady =
     metaStatus.configured &&
@@ -468,8 +730,10 @@ export async function publishToFacebookPage(req: PublishRequest): Promise<Publis
       : !metaStatus.configured
         ? 'META_APP_ID / META_APP_SECRET not configured on backend server.'
         : !metaStatus.connected
-          ? 'No active Facebook OAuth connection or token expired.'
-          : 'No Facebook Page selected.',
+          ? metaStatus.lastError || 'No active Facebook OAuth connection or token expired.'
+          : !metaStatus.selectedPageId
+            ? 'No Facebook Page selected.'
+            : 'Stored Facebook Page token could not be decrypted. Reconnect once in Facebook Connection.',
   });
 
   const failedRule = ruleChecks.find((c) => !c.passed);
@@ -523,7 +787,7 @@ export async function publishToFacebookPage(req: PublishRequest): Promise<Publis
         message: req.message,
         access_token: pageToken!,
       });
-      if (req.sourceUrl) {
+      if (req.includeSourceLink && req.sourceUrl) {
         body.set('link', req.sourceUrl);
       }
       const resp = await fetchMetaGraphJson<{ id: string }>(
@@ -565,7 +829,26 @@ export async function publishToFacebookPage(req: PublishRequest): Promise<Publis
 
     return record;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Meta Graph API publish failed';
+    const rawMsg = err instanceof Error ? err.message : 'Meta Graph API publish failed';
+    const isInvalidSession =
+      /session has been invalidated|error validating access token|changed their password|not accessible|log in to www\.facebook\.com/i.test(
+        rawMsg,
+      );
+    const friendlyMsg = isInvalidSession
+      ? 'Facebook invalidated your previous token after a password change or security check. Open Auto-Post and tap Reconnect Facebook once to save a fresh permanent token.'
+      : rawMsg;
+
+    if (isInvalidSession) {
+      db.prepare(
+        `UPDATE meta_connection
+         SET selected_page_token_enc = NULL,
+             user_access_token_enc = NULL,
+             last_error = ?,
+             updated_at = ?
+         WHERE selected_page_id = ? OR user_id = ?`,
+      ).run(friendlyMsg, now, metaStatus.selectedPageId || '', req.userId);
+    }
+
     const record: PublishingRecord = {
       id: recordId,
       userId: req.userId,
@@ -581,7 +864,7 @@ export async function publishToFacebookPage(req: PublishRequest): Promise<Publis
       externalPostId: null,
       externalPostUrl: null,
       graphicHash,
-      errorMessage: msg.slice(0, 400),
+      errorMessage: friendlyMsg.slice(0, 400),
       ruleChecks,
       createdAt: now,
     };

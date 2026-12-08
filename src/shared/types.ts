@@ -154,7 +154,13 @@ export interface EditorialDraft {
 }
 
 export interface GraphicLayoutTokens {
-  layoutStyle: 'broadsheet-split' | 'navy-gold-frame' | 'minimal-dark' | 'editorial-banner';
+  layoutStyle:
+    | 'bm-urdu-card'
+    | 'bm-broadcast'
+    | 'broadsheet-split'
+    | 'navy-gold-frame'
+    | 'minimal-dark'
+    | 'editorial-banner';
   backgroundColor: string;
   surfaceColor: string;
   accentColor: string;
@@ -201,6 +207,14 @@ export interface PublishingRecord {
   createdAt: string;
 }
 
+export interface AutoPublishRunResult {
+  attempted: boolean;
+  published: boolean;
+  pageName: string | null;
+  record: PublishingRecord | null;
+  skippedReason: string | null;
+}
+
 export interface FacebookPageSummary {
   id: string;
   name: string;
@@ -238,6 +252,10 @@ export interface PlatformSettings {
   duplicateCooldownHours: number;
   preventRepeatedGraphics: boolean;
   defaultPostLanguage: 'en' | 'ur' | 'both';
+  quietHoursEnabled: boolean;
+  quietHoursStartHour: number; // 0-23 (0 = 12:00 AM)
+  quietHoursEndHour: number; // 0-23 (5 = 5:00 AM)
+  quietHoursTimezone: string; // e.g. 'Asia/Karachi' (PKT)
   regionPriorities: Record<string, number>;
   updatedAt: string;
 }

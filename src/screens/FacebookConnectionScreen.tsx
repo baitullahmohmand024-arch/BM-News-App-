@@ -4,12 +4,13 @@ import {
   Copy,
   ExternalLink,
   Link2Off,
+  Play,
   RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { API_BASE, api } from '../lib/api';
 import { formatExactTime } from '../lib/format';
-import type { AuthState, MetaConnectionStatus } from '../shared/types';
+import type { AuthState, MetaConnectionStatus, PlatformSettings } from '../shared/types';
 
 interface FacebookConnectionScreenProps {
   authState: AuthState;
@@ -23,16 +24,19 @@ export function FacebookConnectionScreen({
   onStatusChanged,
 }: FacebookConnectionScreenProps) {
   const [status, setStatus] = useState<MetaConnectionStatus | null>(null);
+  const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [runningAuto, setRunningAuto] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const load = async () => {
     setLoading(true);
     try {
-      const res = await api.getMetaStatus();
-      setStatus(res);
+      const [metaRes, settingsRes] = await Promise.all([api.getMetaStatus(), api.getSettings()]);
+      setStatus(metaRes);
+      setSettings(settingsRes.settings);
     } catch (err) {
       setNotice({ type: 'err', text: err instanceof Error ? err.message : 'Unable to check Meta status.' });
     } finally {
@@ -46,10 +50,19 @@ export function FacebookConnectionScreen({
 
   // Listen for OAuth popup postMessage completion
   useEffect(() => {
+    let backendOrigin = '';
+    if (API_BASE) {
+      try {
+        backendOrigin = new URL(API_BASE).origin;
+      } catch {
+        backendOrigin = '';
+      }
+    }
     const onMessage = (event: MessageEvent) => {
       const origin = event.origin;
       if (
         origin !== window.location.origin &&
+        origin !== backendOrigin &&
         !origin.endsWith('.run.app') &&
         !origin.includes('localhost')
       ) {
@@ -145,8 +158,68 @@ export function FacebookConnectionScreen({
     }
   };
 
-  const callbackUri =
-    typeof window !== 'undefined'
+  const handleToggleAutoPublish = async (enabled: boolean) => {
+    if (!authState.authenticated) {
+      onRequireAuth();
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.updateSettings({ autoPublishEnabled: enabled });
+      setSettings(res.settings);
+      onStatusChanged();
+      const target = status?.selectedPageName?.trim() || 'BM News';
+      setNotice({
+        type: 'ok',
+        text: enabled
+          ? `Automatic picture posting is ON for ${target} (checks every ${res.settings.discoveryIntervalMinutes} min).`
+          : `Automatic posting paused for ${target}. You can still publish manually from AI Post Studio.`,
+      });
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not update auto-publish setting.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunAutoPublishNow = async () => {
+    if (!authState.authenticated) {
+      onRequireAuth();
+      return;
+    }
+    setRunningAuto(true);
+    setNotice(null);
+    try {
+      const { result } = await api.runAutoPublish();
+      onStatusChanged();
+      if (result.published && result.record) {
+        setNotice({
+          type: 'ok',
+          text: `Published to ${result.pageName || 'BM News'}: "${result.record.storyTitle}"`,
+        });
+      } else {
+        setNotice({
+          type: result.attempted ? 'err' : 'ok',
+          text: result.skippedReason || 'No new qualifying story to publish right now.',
+        });
+      }
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Auto-publish check failed.',
+      });
+    } finally {
+      setRunningAuto(false);
+    }
+  };
+
+  const callbackUri = API_BASE
+    ? `${API_BASE}/api/meta/callback`
+    : typeof window !== 'undefined'
       ? `${window.location.origin}/api/meta/callback`
       : status?.redirectUriDev || '/api/meta/callback';
 
@@ -274,6 +347,67 @@ export function FacebookConnectionScreen({
                 )}
               </div>
             </section>
+
+            {/* Automatic Posting Control for Selected Page */}
+            {status.connected && status.selectedPageId && settings && (
+              <section className="space-y-4 border border-[#E2DFD7] bg-white p-6 dark:border-white/10 dark:bg-[#111B2E]">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Automated Picture Publishing
+                    </p>
+                    <h3 className="mt-1 font-serif text-lg font-semibold">
+                      {status.selectedPageName?.trim() || 'BM News'} —{' '}
+                      <span
+                        className={
+                          settings.autoPublishEnabled && !settings.globalPaused
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }
+                      >
+                        {settings.globalPaused
+                          ? 'Paused Globally'
+                          : settings.autoPublishEnabled
+                            ? 'Auto-Post Active'
+                            : 'Manual Only'}
+                      </span>
+                    </h3>
+                    <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                      Checks every <strong>{settings.discoveryIntervalMinutes} min</strong> on the
+                      server and posts up to 1 verified trending story (score ≥{' '}
+                      <span className="font-mono">{settings.minTrendScoreToPublish}</span>, ≥{' '}
+                      <span className="font-mono">{settings.minSourcesToPublish}</span> sources) as
+                      a native Facebook picture post with no website link attached.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 border border-[#E2DFD7] px-3 py-2 text-xs font-semibold dark:border-white/15">
+                    <input
+                      type="checkbox"
+                      checked={settings.autoPublishEnabled}
+                      disabled={busy}
+                      onChange={(e) => void handleToggleAutoPublish(e.target.checked)}
+                      className="h-4 w-4 accent-[#C9A24D]"
+                    />
+                    Auto-Post
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 border-t border-[#E2DFD7] pt-3 dark:border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => void handleRunAutoPublishNow()}
+                    disabled={runningAuto || busy || settings.globalPaused}
+                    className="inline-flex items-center gap-1.5 border border-[#E2DFD7] px-3.5 py-2 text-xs font-semibold hover:border-[#9A7424] disabled:opacity-45 dark:border-white/15 dark:hover:border-[#C9A24D]"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {runningAuto ? 'Checking & Posting…' : 'Run Auto-Post Now'}
+                  </button>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Adjust thresholds or caption language in Settings. All posts are logged in Publishing History.
+                  </span>
+                </div>
+              </section>
+            )}
 
             {/* Managed Facebook Pages Selector */}
             {status.connected && (

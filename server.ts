@@ -34,14 +34,17 @@ import {
 import {
   buildMetaAuthUrl,
   disconnectMeta,
+  exportSealedMetaVault,
   getMetaConnectionStatus,
   handleMetaOAuthCallback,
   isMetaConfigured,
   mapPublishingRecord,
   publishToFacebookPage,
+  restoreSealedMetaVault,
   selectFacebookPage,
   syncMetaAccountDetails,
 } from './server/services/metaPublisher.ts';
+import { runAutoPublishCycle } from './server/services/autoPublisher.ts';
 import type {
   AnalyticsSummary,
   AuthState,
@@ -69,8 +72,70 @@ interface AuthedRequest extends Request {
   user?: AuthUser;
 }
 
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SESSION_COOKIE_NAME = 'bmnews_session';
 const serverStartMs = Date.now();
+
+function readCookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const https = isHttpsRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+    https ? 'SameSite=None' : 'SameSite=Lax',
+    ...(https ? ['Secure'] : []),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+    ...(https ? ['Secure'] : []),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function getSessionTokenFromRequest(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const bearer = header.slice(7).trim();
+    if (bearer.length >= 16) return bearer;
+  }
+  const cookieTok = readCookieValue(req, SESSION_COOKIE_NAME);
+  if (cookieTok && cookieTok.length >= 16) return cookieTok;
+  return null;
+}
 
 function getUserCount(): number {
   const row = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
@@ -78,10 +143,8 @@ function getUserCount(): number {
 }
 
 function getBearerUser(req: Request): AuthUser | null {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
-  if (!token || token.length < 16) return null;
+  const token = getSessionTokenFromRequest(req);
+  if (!token) return null;
 
   const tokenHash = hashToken(token);
   const row = db
@@ -250,6 +313,34 @@ function checkRateLimit(key: string, maxPerMinute: number): boolean {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Strict allowlist CORS for split deployments (e.g. frontend on Vercel, backend on Cloud Run/Railway)
+  const allowedOrigins = new Set(
+    (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter(Boolean),
+  );
+  if (process.env.APP_URL?.trim()) {
+    allowedOrigins.add(process.env.APP_URL.trim().replace(/\/+$/, ''));
+  }
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin?.replace(/\/+$/, '');
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '10mb' }));
   app.use(attachUser);
 
@@ -320,6 +411,7 @@ async function startServer() {
     }
 
     const token = createSession(userId);
+    setSessionCookie(req, res, token);
     res.status(201).json({
       token,
       user: { id: userId, email, name: parsed.data.name, role: 'admin' },
@@ -357,6 +449,7 @@ async function startServer() {
         admin = { id, email, name: 'Newsroom Admin', role: 'admin' };
       }
       const token = createSession(admin.id);
+      setSessionCookie(req, res, token);
       res.json({ token, user: admin });
       return;
     }
@@ -378,6 +471,7 @@ async function startServer() {
     }
 
     const token = createSession(row.id);
+    setSessionCookie(req, res, token);
     res.json({
       token,
       user: { id: row.id, email: row.email, name: row.name, role: row.role },
@@ -385,10 +479,11 @@ async function startServer() {
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const header = req.headers.authorization;
-    if (header?.startsWith('Bearer ')) {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(header.slice(7).trim()));
+    const token = getSessionTokenFromRequest(req);
+    if (token) {
+      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
     }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -533,6 +628,44 @@ async function startServer() {
     }
     const run = await runNewsDiscovery('manual');
     res.json({ run });
+  });
+
+  // Safe image proxy so live RSS news photos render inside the HTML5 Canvas composer without CORS errors
+  app.get('/api/image-proxy', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || !isSafePublicUrl(rawUrl)) {
+      res.status(400).json({ error: 'Valid public image URL is required.' });
+      return;
+    }
+    try {
+      const upstream = await fetch(rawUrl, {
+        headers: {
+          'User-Agent': 'BM-NEWS-Editorial-Aggregator/1.0',
+          Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!upstream.ok || (upstream.url && !isSafePublicUrl(upstream.url))) {
+        res.status(404).end();
+        return;
+      }
+      const rawType = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (!/^image\/(jpeg|jpg|png|webp|gif)$/.test(rawType)) {
+        res.status(415).end();
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > 5 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      res.setHeader('Content-Type', rawType === 'image/jpg' ? 'image/jpeg' : rawType);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(buf);
+    } catch {
+      res.status(502).end();
+    }
   });
 
   app.get('/api/discovery/runs', (_req, res) => {
@@ -747,7 +880,7 @@ async function startServer() {
       .optional()
       .default('unverified'),
     tone: z.enum(['authoritative', 'concise', 'analytical']).optional().default('authoritative'),
-    customGuidance: z.string().trim().max(400).optional(),
+    customGuidance: z.string().trim().max(1200).optional(),
   });
 
   app.post('/api/ai/editorial', async (req, res) => {
@@ -768,8 +901,31 @@ async function startServer() {
       const result = await generateBilingualEditorial(parsed.data);
       res.json({ editorial: result });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Editorial generation failed';
-      res.status(502).json({ error: msg });
+      const raw = err instanceof Error ? err.message : 'Editorial generation failed';
+      const isQuota =
+        raw.includes('RESOURCE_EXHAUSTED') || raw.includes('quota') || raw.includes('"code":429');
+      const isAuth =
+        raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('"code":403');
+      if (isQuota) {
+        res.status(429).json({
+          error:
+            'Daily free-tier Gemini AI quota is exhausted. Wait for reset or select a billing-enabled API key in Settings > Secrets.',
+        });
+        return;
+      }
+      if (isAuth) {
+        res.status(403).json({
+          error: 'Gemini API key is invalid or unauthorized. Please check Settings > Secrets.',
+        });
+        return;
+      }
+      if (raw.includes('"code":503') || raw.includes('UNAVAILABLE')) {
+        res.status(503).json({
+          error: 'Gemini AI is experiencing temporary high demand. Please tap AI Write again in a few seconds.',
+        });
+        return;
+      }
+      res.status(502).json({ error: raw.slice(0, 300) });
     }
   });
 
@@ -1045,6 +1201,30 @@ async function startServer() {
     res.json(getMetaConnectionStatus(req.user?.id ?? null));
   });
 
+  app.get('/api/meta/vault', requireAuth, (req: AuthedRequest, res) => {
+    const vault = exportSealedMetaVault(req.user?.id ?? null);
+    res.json({ vault });
+  });
+
+  app.post('/api/meta/restore', (req: AuthedRequest, res) => {
+    if (!checkRateLimit(`meta-restore:${req.ip}`, 20)) {
+      res.status(429).json({ error: 'Too many restore attempts.' });
+      return;
+    }
+    const schema = z.object({ vault: z.string().min(20).max(24_000) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid vault payload.' });
+      return;
+    }
+    const restored = restoreSealedMetaVault(parsed.data.vault, req.user?.id ?? null);
+    if (!restored || !restored.connected) {
+      res.status(401).json({ error: 'Saved connection could not be verified.' });
+      return;
+    }
+    res.json(restored);
+  });
+
   app.get('/api/meta/auth-url', requireAuth, (req: AuthedRequest, res) => {
     try {
       const { url } = buildMetaAuthUrl(req.user!.id);
@@ -1157,6 +1337,7 @@ async function startServer() {
       .optional()
       .default('unverified'),
     graphicDataUrl: z.string().max(7_500_000).nullable().optional(),
+    includeSourceLink: z.boolean().optional().default(false),
     mode: z.enum(['manual', 'automated']).optional().default('manual'),
   });
 
@@ -1195,11 +1376,26 @@ async function startServer() {
       trendScore,
       sourceCount,
       graphicDataUrl: parsed.data.graphicDataUrl ?? null,
+      includeSourceLink: parsed.data.includeSourceLink,
       mode: parsed.data.mode,
     });
 
     const httpCode = record.status === 'published' ? 200 : 422;
     res.status(httpCode).json({ record });
+  });
+
+  app.post('/api/autopublish/run', requireAuth, async (req: AuthedRequest, res) => {
+    if (!checkRateLimit(`autopublish:${req.ip}`, 6)) {
+      res.status(429).json({ error: 'Auto-publish check rate limit reached. Try again in a minute.' });
+      return;
+    }
+    try {
+      const result = await runAutoPublishCycle('manual', req.user!.id);
+      res.json({ result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Automatic publishing check failed.';
+      res.status(500).json({ error: msg });
+    }
   });
 
   app.post('/api/publish/:id/retry', requireAuth, async (req: AuthedRequest, res) => {
@@ -1231,9 +1427,6 @@ async function startServer() {
       parts.push(
         [d.headlineUr, d.captionUr, d.descriptionUr, d.hashtagsUr.join(' ')].filter(Boolean).join('\n\n'),
       );
-    }
-    if (d.sourceName && d.sourceUrl) {
-      parts.push(`Source: ${d.sourceName} — ${d.sourceUrl}`);
     }
 
     const record = await publishToFacebookPage({
@@ -1297,6 +1490,25 @@ async function startServer() {
     duplicateCooldownHours: z.number().int().min(1).max(168).optional(),
     preventRepeatedGraphics: z.boolean().optional(),
     defaultPostLanguage: z.enum(['en', 'ur', 'both']).optional(),
+    quietHoursEnabled: z.boolean().optional(),
+    quietHoursStartHour: z.number().int().min(0).max(23).optional(),
+    quietHoursEndHour: z.number().int().min(0).max(23).optional(),
+    quietHoursTimezone: z
+      .string()
+      .min(2)
+      .max(64)
+      .refine(
+        (tz) => {
+          try {
+            new Intl.DateTimeFormat('en-US', { timeZone: tz });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        { message: 'Invalid timezone' },
+      )
+      .optional(),
     regionPriorities: z.record(z.string(), z.number().min(0).max(100)).optional(),
   });
 

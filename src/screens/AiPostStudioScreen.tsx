@@ -26,6 +26,16 @@ interface AiPostStudioScreenProps {
   attachedGraphicDataUrl: string | null;
   onClearAttachedGraphic: () => void;
   onSelectStory: (story: NewsStory | null) => void;
+  onSendToGraphics: (payload: {
+    kicker: string;
+    exactTitle: string;
+    headlineEn: string;
+    captionEn: string;
+    headlineUr: string;
+    captionUr: string;
+    sourceName: string;
+    preferredLang: 'en' | 'ur';
+  }) => void;
   authState: AuthState;
   onRequireAuth: () => void;
   onNavigate: (screen: ScreenId) => void;
@@ -39,6 +49,7 @@ export function AiPostStudioScreen({
   attachedGraphicDataUrl,
   onClearAttachedGraphic,
   onSelectStory,
+  onSendToGraphics,
   authState,
   onRequireAuth,
   onNavigate,
@@ -57,6 +68,7 @@ export function AiPostStudioScreen({
   const [tone, setTone] = useState<'authoritative' | 'concise' | 'analytical'>('authoritative');
   const [customGuidance, setCustomGuidance] = useState('');
   const [language, setLanguage] = useState<'en' | 'ur' | 'both'>('both');
+  const [includeSourceLink, setIncludeSourceLink] = useState(false);
 
   const [headlineEn, setHeadlineEn] = useState('');
   const [captionEn, setCaptionEn] = useState('');
@@ -130,7 +142,7 @@ export function AiPostStudioScreen({
         .join('\n\n');
       if (ur) blocks.push(ur);
     }
-    if (sourceName.trim()) {
+    if (includeSourceLink && sourceName.trim()) {
       blocks.push(
         sourceUrl.trim()
           ? `Source: ${sourceName.trim()} — ${sourceUrl.trim()}`
@@ -148,6 +160,7 @@ export function AiPostStudioScreen({
     captionUr,
     descriptionUr,
     hashtagsUrText,
+    includeSourceLink,
     sourceName,
     sourceUrl,
   ]);
@@ -253,7 +266,8 @@ export function AiPostStudioScreen({
         storyId: selectedStory?.id ?? null,
         storyTitle: headlineEn.trim() || headlineUr.trim() || sourceTitle.trim() || 'BM NEWS Post',
         message: composedMessage,
-        sourceUrl: sourceUrl.trim(),
+        sourceUrl: includeSourceLink ? sourceUrl.trim() : '',
+        includeSourceLink,
         language,
         verificationStatus,
         graphicDataUrl: attachedGraphicDataUrl,
@@ -600,7 +614,11 @@ export function AiPostStudioScreen({
                     BM NEWS
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Facebook Page Preview · Just now
+                    {attachedGraphicDataUrl
+                      ? 'Picture Post Style · No link card'
+                      : includeSourceLink
+                        ? 'Link Post Style'
+                        : 'Clean Post · No website link'}
                   </p>
                 </div>
                 <button
@@ -643,7 +661,7 @@ export function AiPostStudioScreen({
                       )}
                     </div>
                   )}
-                  {sourceName && (
+                  {includeSourceLink && sourceName && (
                     <p className="border-t border-[#E2DFD7] pt-2 text-[11px] text-slate-500 dark:border-white/10 dark:text-slate-400">
                       Source: {sourceName}
                       {safeExternalHref(sourceUrl) && (
@@ -665,7 +683,7 @@ export function AiPostStudioScreen({
                 </div>
               ) : (
                 <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                  Generate bilingual copy or type in the editor to preview your Facebook post.
+                  Generate bilingual copy or type in the editor to preview your Facebook picture post.
                 </p>
               )}
 
@@ -677,7 +695,7 @@ export function AiPostStudioScreen({
                     className="w-full border border-[#E2DFD7] object-contain dark:border-white/10"
                   />
                   <div className="flex justify-between text-[11px] text-slate-500">
-                    <span>Attached PNG graphic ready</span>
+                    <span>Attached PNG · Publishes as native Facebook Photo</span>
                     <button
                       type="button"
                       onClick={onClearAttachedGraphic}
@@ -690,13 +708,43 @@ export function AiPostStudioScreen({
               ) : (
                 <button
                   type="button"
-                  onClick={() => onNavigate('graphics')}
-                  className="flex w-full items-center justify-center gap-2 border border-dashed border-[#E2DFD7] py-4 text-xs font-medium text-slate-500 hover:border-[#9A7424] hover:text-[#9A7424] dark:border-white/15 dark:text-slate-400 dark:hover:border-[#C9A24D] dark:hover:text-[#C9A24D]"
+                  onClick={() =>
+                    onSendToGraphics({
+                      kicker: `${country.toUpperCase()} · ${category.toUpperCase()}`,
+                      exactTitle: sourceTitle.trim(),
+                      headlineEn: headlineEn.trim() || sourceTitle.trim(),
+                      captionEn: captionEn.trim() || sourceSummary.trim().slice(0, 150),
+                      headlineUr: headlineUr.trim(),
+                      captionUr: captionUr.trim(),
+                      sourceName: sourceName.trim(),
+                      preferredLang: language === 'ur' ? 'ur' : 'en',
+                    })
+                  }
+                  className="flex w-full items-center justify-center gap-2 border border-dashed border-[#9A7424]/60 py-4 text-xs font-semibold text-[#9A7424] hover:bg-[#9A7424]/5 dark:border-[#C9A24D]/50 dark:text-[#C9A24D]"
                 >
                   <ImageIcon className="h-4 w-4" />
-                  Create or attach graphic in Reference Studio
+                  Put Exact Headline on Graphic Design →
                 </button>
               )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-300">
+              <label className="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={includeSourceLink}
+                  onChange={(e) => setIncludeSourceLink(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#C9A24D]"
+                />
+                <span>Include website link in caption</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => onNavigate('graphics')}
+                className="text-[11px] text-[#9A7424] hover:underline dark:text-[#C9A24D]"
+              >
+                Edit graphic
+              </button>
             </div>
 
             {notice && (

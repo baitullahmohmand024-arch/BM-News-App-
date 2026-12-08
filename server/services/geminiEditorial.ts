@@ -8,6 +8,12 @@ import type {
 import { isSafePublicUrl } from '../security.ts';
 
 const TEXT_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('"code":429') || msg.includes('quota');
+}
 
 export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
@@ -197,6 +203,96 @@ export interface GeneratedEditorial {
   hashtagsUr: string[];
 }
 
+const BOILERPLATE_RE =
+  /واٹس ایپ|یوٹیوب چینل|فیس بک پیج|مزید پڑھیے|تصویر کا ذریعہ|ای میل درج|کاپی رائٹ|subscribe|newsletter|follow us|copyright|all rights reserved|sign up for/i;
+
+function extractKeywordTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3)
+    .slice(0, 12);
+}
+
+/**
+ * Safely fetches clean, deduplicated, verified lead paragraphs from the original news article
+ * so editorial copy can cover the full story instead of a truncated 1-sentence RSS snippet.
+ */
+export async function fetchArticleContextExcerpt(
+  url: string,
+  titleHint = '',
+  maxChars = 4200,
+): Promise<string> {
+  if (!url || !isSafePublicUrl(url)) return '';
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (compatible; BM-NEWS-Editorial-Desk/1.0; +https://bmnews.local)',
+        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(5500),
+    });
+    if (!res.ok) return '';
+    if (res.url && !isSafePublicUrl(res.url)) return '';
+    const ctype = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ctype.includes('text/html') && !ctype.includes('application/xhtml')) return '';
+
+    const isLiveBlog = /\/live\//i.test(res.url || url);
+    const html = (await res.text()).slice(0, 220_000);
+    const cleaned = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
+      .replace(/<nav[\s\S]*?<\/nav>/gi, ' ');
+
+    const seen = new Set<string>();
+    const allParagraphs: string[] = [];
+    const pRegex = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = pRegex.exec(cleaned)) !== null && allParagraphs.length < 40) {
+      const text = match[1]
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&lsquo;|&rsquo;/gi, '’')
+        .replace(/&ldquo;|&rdquo;/gi, '"')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (text.length < 45 || /^https?:\/\//i.test(text) || BOILERPLATE_RE.test(text)) continue;
+      const key = text.slice(0, 90);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      allParagraphs.push(text);
+    }
+
+    if (allParagraphs.length === 0) return '';
+
+    // On live-blog URLs (e.g. BBC Urdu /live/...), only keep paragraphs relevant to this story's headline
+    if (isLiveBlog && titleHint.trim()) {
+      const tokens = extractKeywordTokens(titleHint);
+      const relevant = allParagraphs.filter((p) => {
+        const lower = p.toLowerCase();
+        const hits = tokens.filter((t) => lower.includes(t)).length;
+        return hits >= Math.min(2, Math.max(1, Math.floor(tokens.length / 4)));
+      });
+      if (relevant.length === 0) return '';
+      return relevant.slice(0, 8).join('\n\n').slice(0, maxChars).trim();
+    }
+
+    return allParagraphs.slice(0, 12).join('\n\n').slice(0, maxChars).trim();
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Generates original bilingual English and Urdu social editorial copy using Gemini structured output.
  */
@@ -213,20 +309,26 @@ export async function generateBilingualEditorial(params: {
 }): Promise<GeneratedEditorial> {
   const ai = getClient();
 
+  const extraExcerpt = params.sourceUrl
+    ? await fetchArticleContextExcerpt(params.sourceUrl, params.title, 4200)
+    : '';
+
   const cautionNote =
     params.verificationStatus === 'confirmed'
-      ? 'This story has multi-source confirmation. Keep phrasing factual and attributed.'
+      ? 'This story has multi-source confirmation. Keep phrasing sharp, authoritative, and factual.'
       : params.verificationStatus === 'developing'
-        ? 'This is a DEVELOPING story. Use careful, attributed language ("according to reports", "as reported by"). Do not state developing details as final.'
+        ? 'This is a developing news story. Keep facts accurate and avoid stating unconfirmed outcomes as final.'
         : params.verificationStatus === 'disputed'
-          ? 'This story contains DISPUTED claims. Clearly frame differing reports neutrally.'
-          : 'This is a SINGLE-SOURCE / UNVERIFIED report. Explicitly attribute every claim to the original publisher (e.g., "According to <Publisher>...") and NEVER present it as independently confirmed.';
+          ? 'This story contains differing viewpoints. Present the news neutrally and accurately.'
+          : 'Stay strictly faithful to the reported facts without adding unsupported details or fabricated quotes.';
 
-  const prompt = `Draft original, copyright-respecting newsroom social media copy for BM NEWS in BOTH English and authentic, natural newsroom Urdu (Nastaliq-appropriate standard journalistic Urdu, NOT awkward literal translation).
+  const prompt = `You are a legendary master Pakistani Urdu newsroom chief editor writing for BM NEWS Facebook picture posts.
+Write original, copyright-respecting copy in BOTH authentic, gripping, prime-time journalistic Urdu (Nastaliq-ready, like a seasoned BBC Urdu / Geo / Dawn News veteran editor — NEVER robotic or literal translation) and English.
 
 SOURCE MATERIAL (DO NOT COPY VERBATIM):
 - Original Headline: ${params.title}
 - Summary: ${params.summary}
+${extraExcerpt ? `- Full Verified Article Context:\n${extraExcerpt}` : ''}
 - Publisher: ${params.sourceName}
 - Region: ${params.country}
 - Category: ${params.category}
@@ -234,55 +336,103 @@ SOURCE MATERIAL (DO NOT COPY VERBATIM):
 - Tone: ${params.tone || 'authoritative'}
 ${params.customGuidance ? `- Editor Guidance: ${params.customGuidance}` : ''}
 
-FACTUALITY & COPYRIGHT RULES:
+STRICT JOURNALISTIC PATTERN FOR URDU & ENGLISH:
 - ${cautionNote}
-- Never fabricate quotations, statistics, dates, casualties, or unnamed officials.
-- Avoid clickbait, sensationalism, or misleading headlines.
-- Include natural attribution to ${params.sourceName}.
+- NEVER start the headline or description with boring source attribution like "رپورٹ کے مطابق", "بی بی سی اردو کے مطابق", "جنگ نیوز کے مطابق", "ذرائع کے مطابق", or "According to <Publisher>...".
+- headlineUr (PICTURE TITLE ON GRAPHIC): Write an UNFORGETTABLE, powerful, crisp Urdu hook headline (6 to 10 words max) crafted like a veteran chief editor — immediately stops the scroll, highlights the strongest human or national angle, crystal clear for large white Nastaliq text on a news card.
+- captionUr: Write a sharp 1-line Urdu sub-headline (5 to 9 words) that adds punch right under the title.
+- descriptionUr (COMPLETE FACEBOOK POST DESCRIPTION): Write the **COMPLETE, self-contained news story** in polished, flowing journalistic Urdu — NEVER leave it short, vague, or cut off mid-thought! Cover ALL important facts from the source material cleanly in **4 to 5 well-paced paragraphs** (aim for **160 to 250 Urdu words** when full article context is available, or **120 to 160 Urdu words** for brief breaking items):
+  1) Opening lead: punchy, direct opening giving the biggest news right away (zero boring "حوالہ" or "رپورٹ کے مطابق").
+  2) Key details: who, what, where, when, exact numbers/figures or official announcements reported in the story.
+  3) Reactions / statements / background: important context, previous events, or viewpoints mentioned in the report.
+  4) Clear closing paragraph: why it matters to readers/Pakistan and what happens next — always end on a complete, satisfying sentence.
+  Do NOT paste any website URL or link, and do NOT write "حوالہ:" inside descriptionUr (the app appends "حوالہ: ${params.sourceName}" cleanly at the very end).
+- descriptionEn: Same **COMPLETE, self-contained journalistic style** (**4 concise paragraphs, ~140 to 210 English words**), ending cleanly with zero URLs and no "Source:" footer.
+- Never fabricate quotations, statistics, dates, casualties, or unnamed officials beyond the provided source material.
 - English hashtags: 4 to 6 relevant tags starting with # (including #BMNews).
-- Urdu hashtags: 4 to 6 relevant Urdu/bilingual tags starting with # (including #BMNews).`;
+- Urdu hashtags: 4 to 6 relevant Urdu/bilingual tags starting with # (including #BMNews #PakistanNews #UrduNews).`;
 
-  const response = await ai.models.generateContent({
-    model: TEXT_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are the chief bilingual (English & Urdu) social editor at BM NEWS, an authoritative global newsroom. Write crisp, accurate, non-sensational headlines, short captions (1-2 sentences), detailed descriptions (2 short paragraphs), and clean hashtags.',
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          headlineEn: { type: Type.STRING, description: 'Original English newsroom headline (max 95 chars).' },
-          captionEn: { type: Type.STRING, description: 'Short engaging factual English social caption (1-2 sentences).' },
-          descriptionEn: { type: Type.STRING, description: 'Detailed original English post body (2 concise paragraphs with publisher attribution).' },
-          hashtagsEn: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '4-6 English hashtags starting with #.',
-          },
-          headlineUr: { type: Type.STRING, description: 'Natural journalistic Urdu headline in Urdu script.' },
-          captionUr: { type: Type.STRING, description: 'Short factual Urdu social caption (1-2 sentences).' },
-          descriptionUr: { type: Type.STRING, description: 'Detailed original Urdu post body (2 concise paragraphs with publisher attribution).' },
-          hashtagsUr: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '4-6 Urdu hashtags starting with #.',
-          },
+  const requestConfig = {
+    systemInstruction:
+      'You are the legendary chief bilingual (English & Urdu) newsroom editor at BM NEWS. Your graphic hook headlines are magnetic, sharp, and unforgettable (6-10 words). Your Facebook post descriptions are ALWAYS complete, thorough, well-structured, and never cut off (4-5 crisp journalistic paragraphs, 160-250 Urdu words / 140-210 English words), reading like a master journalist.',
+    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        headlineEn: { type: Type.STRING, description: 'Sharp, magnetic English newsroom hook headline (max 90 chars).' },
+        captionEn: { type: Type.STRING, description: 'Crisp 1-line English sub-headline.' },
+        descriptionEn: {
+          type: Type.STRING,
+          description:
+            'Complete, self-contained journalistic English story: 4 balanced paragraphs (~140-210 words), covering all key facts with a clean ending. No URLs and no Source footer.',
         },
-        required: [
-          'headlineEn',
-          'captionEn',
-          'descriptionEn',
-          'hashtagsEn',
-          'headlineUr',
-          'captionUr',
-          'descriptionUr',
-          'hashtagsUr',
-        ],
+        hashtagsEn: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '4-6 English hashtags starting with #.',
+        },
+        headlineUr: {
+          type: Type.STRING,
+          description:
+            'Unforgettable, magnetic veteran-journalist Urdu hook headline for the graphic card (6-10 words in Urdu script).',
+        },
+        captionUr: { type: Type.STRING, description: 'Crisp 1-line Urdu sub-headline (5-9 words).' },
+        descriptionUr: {
+          type: Type.STRING,
+          description:
+            'Complete, self-contained journalistic Urdu story: 4-5 balanced paragraphs (~160-250 Urdu words), covering all key facts, background, and impact with a complete closing sentence. No URLs and no حوالہ footer.',
+        },
+        hashtagsUr: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '4-6 Urdu hashtags starting with #.',
+        },
       },
+      required: [
+        'headlineEn',
+        'captionEn',
+        'descriptionEn',
+        'hashtagsEn',
+        'headlineUr',
+        'captionUr',
+        'descriptionUr',
+        'hashtagsUr',
+      ],
     },
-  });
+  };
+
+  const callWithRetry = async (model: string, cfg: typeof requestConfig | Omit<typeof requestConfig, 'thinkingConfig'>) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await ai.models.generateContent({ model, contents: prompt, config: cfg });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        const isTransient = msg.includes('"code":503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
+        if (isTransient && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1400));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('Editorial generation failed after retry.');
+  };
+
+  let response;
+  try {
+    response = await callWithRetry(TEXT_MODEL, requestConfig);
+  } catch (err) {
+    if (isQuotaError(err)) {
+      console.warn(
+        `[BM NEWS] ${TEXT_MODEL} quota exhausted; retrying editorial generation with ${FALLBACK_TEXT_MODEL}.`,
+      );
+      const { thinkingConfig: _omit, ...liteConfig } = requestConfig;
+      response = await callWithRetry(FALLBACK_TEXT_MODEL, liteConfig);
+    } else {
+      throw err;
+    }
+  }
 
   const raw = (response.text ?? '{}').trim();
   const parsed = JSON.parse(raw) as GeneratedEditorial;
@@ -374,7 +524,14 @@ Ensure high contrast between backgroundColor/surfaceColor and textColor (WCAG AA
   const safeHex = (val: unknown, fallback: string) =>
     typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim()) ? val.trim() : fallback;
 
-  const validLayouts = ['broadsheet-split', 'navy-gold-frame', 'minimal-dark', 'editorial-banner'] as const;
+  const validLayouts = [
+    'bm-urdu-card',
+    'bm-broadcast',
+    'broadsheet-split',
+    'navy-gold-frame',
+    'minimal-dark',
+    'editorial-banner',
+  ] as const;
   const validAlign = ['left', 'center', 'right'] as const;
   const validLogo = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
 

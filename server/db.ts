@@ -13,14 +13,18 @@ db.pragma('foreign_keys = ON');
 
 export const DEFAULT_SETTINGS: PlatformSettings = {
   globalPaused: false,
-  autoPublishEnabled: false, // Safe default: disabled until user explicitly connects Meta and enables
+  autoPublishEnabled: true, // Enabled for automatic Urdu picture posting to BM News Facebook Page
   discoveryIntervalMinutes: 15,
-  minTrendScoreToPublish: 72,
-  minSourcesToPublish: 2,
-  requireVerificationForAutoPublish: true,
+  minTrendScoreToPublish: 58,
+  minSourcesToPublish: 1,
+  requireVerificationForAutoPublish: false,
   duplicateCooldownHours: 24,
   preventRepeatedGraphics: true,
-  defaultPostLanguage: 'both',
+  defaultPostLanguage: 'ur',
+  quietHoursEnabled: true,
+  quietHoursStartHour: 0, // 12:00 AM PKT
+  quietHoursEndHour: 5, // 5:00 AM PKT (Fajr / Subh)
+  quietHoursTimezone: 'Asia/Karachi',
   regionPriorities: {
     Pakistan: 100,
     'United States': 90,
@@ -47,7 +51,48 @@ interface SeedProvider {
 }
 
 const SEED_PROVIDERS: SeedProvider[] = [
-  // Pakistan
+  // Pakistan — Urdu (Primary Trending & Breaking Feeds)
+  {
+    id: 'rss-bbc-urdu',
+    name: 'BBC Urdu',
+    type: 'rss',
+    url: 'https://feeds.bbci.co.uk/urdu/rss.xml',
+    country: 'Pakistan',
+    defaultCategory: 'Breaking News',
+    enabled: 1,
+    requiresKey: null,
+  },
+  {
+    id: 'rss-express-urdu',
+    name: 'Express News Urdu',
+    type: 'rss',
+    url: 'https://www.express.pk/feed/',
+    country: 'Pakistan',
+    defaultCategory: 'Breaking News',
+    enabled: 1,
+    requiresKey: null,
+  },
+  {
+    id: 'rss-jang-urdu',
+    name: 'Jang News Urdu',
+    type: 'rss',
+    url: 'https://jang.com.pk/rss/1/1',
+    country: 'Pakistan',
+    defaultCategory: 'Breaking News',
+    enabled: 1,
+    requiresKey: null,
+  },
+  {
+    id: 'rss-dw-urdu',
+    name: 'DW Urdu',
+    type: 'rss',
+    url: 'https://rss.dw.com/xml/rss-urd-all',
+    country: 'Pakistan',
+    defaultCategory: 'World',
+    enabled: 1,
+    requiresKey: null,
+  },
+  // Pakistan — English corroboration feeds
   {
     id: 'rss-dawn',
     name: 'Dawn News',

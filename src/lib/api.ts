@@ -1,6 +1,7 @@
 import type {
   AnalyticsSummary,
   AuthState,
+  AutoPublishRunResult,
   DiscoveryRun,
   EditorialDraft,
   GraphicLayoutTokens,
@@ -15,9 +16,15 @@ import type {
   VerificationStatus,
 } from '../shared/types';
 
-// Support pointing Capacitor Android APK at a deployed backend URL via VITE_API_BASE_URL.
-// Empty string resolves same-origin in web & AI Studio preview.
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+// Support pointing Vercel frontend or Capacitor Android APK at a deployed backend URL via VITE_API_BASE_URL.
+// Empty string resolves same-origin in local dev & AI Studio preview.
+export const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!path) return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
 
 // Auth session token held strictly in memory (never written to localStorage/sessionStorage).
 let memoryToken: string | null = null;
@@ -49,6 +56,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: 'include',
     headers,
   });
 
@@ -216,6 +224,12 @@ export const api = {
 
   // Meta Graph API
   getMetaStatus: () => request<MetaConnectionStatus>('/api/meta/status'),
+  getMetaVault: () => request<{ vault: string | null }>('/api/meta/vault'),
+  restoreMetaVault: (vault: string) =>
+    request<MetaConnectionStatus>('/api/meta/restore', {
+      method: 'POST',
+      body: JSON.stringify({ vault }),
+    }),
   getMetaAuthUrl: () => request<{ url: string }>('/api/meta/auth-url'),
   refreshMeta: () => request<MetaConnectionStatus>('/api/meta/refresh', { method: 'POST' }),
   selectMetaPage: (pageId: string) =>
@@ -235,12 +249,14 @@ export const api = {
     language: 'en' | 'ur' | 'both';
     verificationStatus: VerificationStatus;
     graphicDataUrl?: string | null;
+    includeSourceLink?: boolean;
     mode?: 'manual' | 'automated';
   }): Promise<{ record: PublishingRecord; ok: boolean }> => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (memoryToken) headers.Authorization = `Bearer ${memoryToken}`;
     const res = await fetch(`${API_BASE}/api/publish/facebook`, {
       method: 'POST',
+      credentials: 'include',
       headers,
       body: JSON.stringify(payload),
     });
@@ -255,6 +271,7 @@ export const api = {
     if (memoryToken) headers.Authorization = `Bearer ${memoryToken}`;
     const res = await fetch(`${API_BASE}/api/publish/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
+      credentials: 'include',
       headers,
     });
     const data = (await res.json()) as { record?: PublishingRecord; error?: string };
@@ -267,6 +284,8 @@ export const api = {
     request<{ records: PublishingRecord[] }>(
       `/api/history?status=${encodeURIComponent(status)}`,
     ),
+  runAutoPublish: () =>
+    request<{ result: AutoPublishRunResult }>('/api/autopublish/run', { method: 'POST' }),
 
   // Settings
   getSettings: () => request<{ settings: PlatformSettings }>('/api/settings'),
